@@ -1718,7 +1718,8 @@ mod tests {
         assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
         for (profile, label) in [
             (Console::SeriesX, "default (performance)"),
-            (Console::SeriesS, "default (quality)"),
+            // No card in tests: Series S Auto stays at Performance.
+            (Console::SeriesS, "default (performance)"),
             (Console::SeriesX, "default (performance)"),
         ] {
             console::set(profile);
@@ -1735,7 +1736,7 @@ mod tests {
         for choice in [None, performance, None] {
             change(&mut s, i, choice);
             assert_eq!(s.opts[i].running, choice);
-            assert_eq!(s.opts[i].text(choice), if choice.is_some() { "performance" } else { "default (quality)" });
+            assert_eq!(s.opts[i].text(choice), if choice.is_some() { "performance" } else { "default (performance)" });
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains("upscaler = off"));
             assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, choice);

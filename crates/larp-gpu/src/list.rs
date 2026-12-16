@@ -3192,6 +3192,15 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// [`thin_submitted`] in two halves: the lists closed now, on the title's
+/// thread, and translated and named later on any thread
+/// (`thin::Closing::finish`).
+pub(crate) use thin::Closing as ThinClosing;
+
+pub(crate) fn thin_close(lists: &[This]) -> ThinClosing {
+    thin::close_for_submission(lists)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless

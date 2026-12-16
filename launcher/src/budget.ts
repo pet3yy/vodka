@@ -51,7 +51,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const dlss = nvidia && (up === 'dlss' || up === 'default')
   const rr = dlss && values.ray_reconstruction === 'on'
   const mode = values.upscaler_mode ?? 'default'
-  const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(launch.console)
+  const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(launch.console, hw?.vramBytes)
     : mode === 'native' && !allowsNative(launch.console, launch.resolution, up, nvidia) ? 'quality' : mode
   const fg = values.frame_generation === '2x' ? 45 : values.frame_generation === '3x' ? 60 : values.frame_generation === '4x' ? 75 : 0
   const segments: Segment[] = []

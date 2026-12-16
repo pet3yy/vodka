@@ -1,5 +1,38 @@
 # VODKA
 
+> ## About this fork: `perf-0.7.6`
+>
+> This is **VODKA v0.7.6** with changes to frame pacing on the CPU side and a fix for the VRAM rise on 6–8 GB cards. Everything else is upstream [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.7.6. The release on this fork ships `vodka.exe` only: drop it into an existing VODKA 0.7.6 install, replacing the one there. Keep a copy of the original first. The launcher and shader packs are upstream's, and no shaders need recompiling.
+>
+> **Turning it on.** The FPS changes are opt-in. Set these two user variables, then restart the launcher:
+>
+> ```powershell
+> [Environment]::SetEnvironmentVariable('LARP_SUBMIT_AHEAD','1','User'); [Environment]::SetEnvironmentVariable('LARP_PRESENT_AHEAD','1','User')
+> ```
+>
+> **What it changes**
+>
+> 1. **Translation on the submit thread** (`LARP_SUBMIT_AHEAD=1`). The title's command lists are translated and sent to the GPU on the layer's submit thread. Before, the title's own thread waited for that. `LARP_SUBMIT_AHEAD_TRANSLATE=0` turns off just this part.
+> 2. **Present ahead** (`LARP_PRESENT_AHEAD=1`). The title hands off its present and starts the next frame. The host present runs on the submit thread behind that frame's work, and the title is never more than one frame ahead. Off in diagnostics builds.
+> 3. **VRAM on cards under 10 GB.** Series S *Auto* upscaling picks Quality only when the card's VRAM budget is 10 GB or more. On cards under 10 GB, the detiling warm-up at startup is skipped. These undo the two causes of 0.7.6's higher VRAM use on 6–8 GB cards. Cards of 10 GB and up are unaffected.
+> 4. **Optional automatic 30/60 frame cap**, and frame-time spikes (95th percentile) measured by the layer to drive it. Off unless chosen.
+>
+> The source also has launcher changes (the recommended upscaler mode now depends on VRAM). The released launcher is upstream's, so they aren't in it.
+>
+> **Measured on one machine** (RTX 3080 Laptop 16 GB, i9-11980HK, 1080p, DLSS Native, 3x frame generation, about 8 minutes of play each, gameplay frames only):
+>
+> | | Upstream 0.7.6 | This fork |
+> |---|---|---|
+> | Base FPS, median | 25.6 | 28.4 |
+> | Base FPS, worst 10% | 22.0 | 23.5 |
+> | Frame-time spikes, 95th / 99th percentile | 45.8 / 55.2 ms | 42.8 / 53.2 ms |
+>
+> That's one run each, not on an identical route, so treat it as an indication. Results on other hardware may differ.
+>
+> **To undo:** remove the two variables, or put back your original `vodka.exe`.
+>
+> Upstream's README follows unchanged.
+
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
@@ -240,6 +273,8 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
+| `LARP_SUBMIT_AHEAD=1` | Opt-in: the title's queue calls (submissions, signals, waits) run in order on a layer thread (`larp-submit-ahead`), so `ExecuteCommandLists` returns without waiting for the layer. With deferred lists on (the default), the wait for the lists' translation moves there too and the title's thread only closes its lists; set `LARP_SUBMIT_AHEAD_TRANSLATE=0` to keep that wait on the title's thread. The present still waits for everything queued. Off when `LARP_GPU_TIMING` is set. The `submit ahead` log line shows the time moved (`translating or waiting for translation`). |
+| `LARP_FRAME_RATE_AUTO=0` | Turn off the automatic frame-rate cap. While `frame_rate` is left at its default, the cap moves between 30 and 60 by what the PC holds: up after 15 s of frames with room under a 60 FPS interval, down to an even 30 after 10 s of missed frames, with a hold of 1 to 10 minutes before trying 60 again. A cap set in F10, the launcher or `LARP_FRAME_RATE` always wins. |
 | `LARP_DLSS_KEEP_SR=1` | Keep Super Resolution resident alongside Ray Reconstruction on all GPUs. By default, GPUs under 10 GiB DXGI budget (or with under 1 GiB headroom) release idle Super Resolution after 3 s of clean Ray Reconstruction to avoid duplicate VRAM use, with a 15 s backoff if the game alternates rapidly. Set `=0` to always release on any GPU. |
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.

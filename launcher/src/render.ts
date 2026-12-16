@@ -416,9 +416,10 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const { console: profile, resolution } = state.config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const vram = state.hardware?.vramBytes
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu(), vram)
     const label = mode === 'default' && size
-      ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile))) : formatChoiceLabel(mode)
+      ? t('Auto ({0})', formatChoiceLabel(defaultUpscalerMode(profile, vram))) : formatChoiceLabel(mode)
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
   return `

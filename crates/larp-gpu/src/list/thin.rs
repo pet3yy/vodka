@@ -1849,16 +1849,49 @@ fn promote_pending(
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    // The title's lists hold their recordings until the call returns.
+    close_for_submission(lists).finish(true).0
+}
+
+/// The recordings of a finished [`Closing`]: each keeps its list of ours
+/// out of the pool of lists to use again (`BACKS`) while it lives. Kept by
+/// a caller on another thread until the lists' host sides are taken, since
+/// the title may have reset its list (and let go of the recording) by then.
+pub(crate) struct Kept(#[allow(dead_code)] Vec<Arc<Recording>>);
+
+/// A submission's lists closed on the title's thread ([`close_for_submission`]),
+/// to be translated to their ends and named by the lists of ours
+/// ([`Closing::finish`]) on any thread: what the title's lists were is
+/// taken here, so the title may reset them once this is made. Each
+/// recording it holds keeps its list of ours (a reset gives the title's
+/// list a new recording).
+pub(crate) struct Closing {
+    t0: std::time::Instant,
+    threshold: u64,
+    by_size: bool,
+    demand_boost: bool,
+    priority: Option<Submission>,
+    out: Vec<This>,
+    slots: Vec<Option<Arc<Recording>>>,
+    pending: Vec<Arc<Recording>>,
+    lists: usize,
+    closed_us: u64,
+}
+
+// SAFETY: the lists it names are ours, or title lists not written down that
+// the queue call passes through; the recordings are shared with the
+// translating threads already.
+unsafe impl Send for Closing {}
+
+/// The title's half of [`submitted`]: the batch marked required (workers
+/// put it first), every list closed and marked submitted.
+pub(crate) fn close_for_submission(lists: &[This]) -> Closing {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
     let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut priority = None;
-    let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
@@ -1899,119 +1932,153 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    let incomplete = pending.len();
-    if !pending.is_empty() {
-        // Immediately elevate any worker already translating an in-flight
-        // recording from this batch so it runs in parallel with our inline work.
-        if demand_boost {
-            for rec in &pending {
-                boost_owner(rec, false);
-            }
-        }
-        let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
-        };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
-        wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
-                };
-                if let Some(rec) = claimed {
-                    run_inline(rec);
-                    continue;
-                }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
-            }
+    Closing {
+        t0: thin_t0,
+        threshold,
+        by_size,
+        demand_boost,
+        priority,
+        out,
+        slots,
+        pending,
+        lists: lists.len(),
+        closed_us,
+    }
+}
+
+impl Closing {
+    /// The lists of ours, in order, once every recording is translated to
+    /// its end: this thread translates what no thread has begun and waits
+    /// for the rest. `title_waits`: the caller is the title's queue call (its
+    /// wait counts as the frame's wait for translation).
+    pub(crate) fn finish(self, title_waits: bool) -> (Vec<This>, Kept) {
+        let Closing { t0: thin_t0, threshold, by_size, demand_boost, priority, mut out, slots, mut pending, lists, closed_us } =
+            self;
+        let finish_t0 = std::time::Instant::now();
+        let mut inline_us = 0u64;
+        let mut sleep_us = 0u64;
+        let mut inline_lists = 0usize;
+        let mut waits = 0usize;
+        let incomplete = pending.len();
+        if !pending.is_empty() {
+            // Immediately elevate any worker already translating an in-flight
+            // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {
                 for rec in &pending {
                     boost_owner(rec, false);
                 }
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
+            let mut run_inline = |rec: Arc<Recording>| {
                 let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
-                    check_ready = true;
-                }
+                rec.run_guarded();
                 if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
+                    inline_us += start.elapsed().as_micros() as u64;
+                    inline_lists += 1;
+                }
+            };
+            // Claim the first (largest) queued recording and leave the rest at the
+            // front of `READY` for workers, waking any idle workers immediately.
+            let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+            wake_workers(wake);
+            if let Some(rec) = first {
+                run_inline(rec);
+            }
+            // Drain all remaining incomplete recordings: prefer stealing any
+            // queued item in this batch over sleeping on an in-flight item.
+            let mut check_ready = true;
+            loop {
+                pending.retain(|r| !r.done());
+                if pending.is_empty() {
+                    break;
+                }
+                if check_ready {
+                    let claimed = {
+                        let mut ready = held(&READY);
+                        let mut found = None;
+                        for rec in &pending {
+                            if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                                found = ready.queue.remove(pos);
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(rec) = claimed {
+                        run_inline(rec);
+                        continue;
+                    }
+                    // All remaining recordings are closed and actively running on
+                    // workers (none can be re-queued while `required` or with
+                    // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
+                    check_ready = false;
+                }
+                if demand_boost {
+                    for rec in &pending {
+                        boost_owner(rec, false);
+                    }
+                }
+                // All remaining recordings are actively running on `larp-list-*`
+                // threads; wait on the first (largest) one.
+                let target = &pending[0];
+                let inner = held(&target.inner);
+                if !target.done() {
+                    let start = (threshold != 0).then(std::time::Instant::now);
+                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                    if !notified {
+                        check_ready = true;
+                    }
+                    if let Some(start) = start {
+                        sleep_us += start.elapsed().as_micros() as u64;
+                        waits += 1;
+                    }
                 }
             }
         }
-    }
-    drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
+        drop(priority);
+        let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+            trace::last_done(&slots, thin_t0)
+        } else {
+            None
         };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
-        tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-            lists = lists.len(),
-            other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
-            "deferred lists: submission time on the calling thread"
-        );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
+        // Resolve placeholders in submission order in the original output buffer.
+        // Only a missing translated list removes a slot, so written never passes i.
+        let mut written = 0;
+        let mut kept = Vec::with_capacity(slots.len());
+        for (i, slot) in slots.into_iter().enumerate() {
+            let list = match slot {
+                None => out[i],
+                Some(recording) => {
+                    let back = recording.back();
+                    kept.push(recording);
+                    if back.is_null() {
+                        continue;
+                    }
+                    back
+                }
+            };
+            out[written] = list;
+            written += 1;
         }
+        out.truncate(written);
+        let total_us = thin_t0.elapsed().as_micros() as u64;
+        if title_waits {
+            crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        } else {
+            crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, closed_us);
+        }
+        let waited_us = finish_t0.elapsed().as_micros() as u64;
+        if threshold != 0 && total_us >= threshold {
+            tracing::info!(
+                total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete, lists, title_waits,
+                other_us = waited_us.saturating_sub(inline_us + sleep_us),
+                "deferred lists: submission time on the calling thread"
+            );
+            if let Some(t) = last_done {
+                t.report(thin_t0);
+            }
+        }
+        (out, Kept(kept))
     }
-    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -4164,6 +4231,38 @@ mod upload_tests {
         // so idle back-lists cannot hoard Bind/upload VRAM.
         assert!(super::BACKS_MOST <= 48);
         assert!(super::BACKS_MOST * 2 <= 96);
+    }
+
+    #[test]
+    fn a_closing_finished_on_another_thread_keeps_its_recording_past_a_reset() {
+        use std::sync::atomic::Ordering;
+
+        let mut back = closed_list();
+        let addr = (&raw mut *back) as usize;
+        let mut front = closed_list();
+        front.object = Object::new(&THIN_FUNCTIONS);
+        let recording = Arc::new(super::Recording::new(0));
+        recording.back_ptr.store(addr, Ordering::Release);
+        recording.done.store(true, Ordering::Release);
+        let weak = Arc::downgrade(&recording);
+        front.thin.get_mut().unwrap().recording = Some(recording);
+        let title = (&raw mut *front) as usize;
+        let closing = super::close_for_submission(&[title as This]);
+        assert!(front.thin.get_mut().unwrap().submitted);
+        // The title resets its list as soon as the call returns: the
+        // front lets go of the recording.
+        front.thin.get_mut().unwrap().recording = None;
+        assert!(weak.upgrade().is_some(), "the closing holds the recording");
+        let (lists, kept) = std::thread::spawn(move || {
+            let (lists, kept) = closing.finish(false);
+            (lists.into_iter().map(|l| l as usize).collect::<Vec<_>>(), kept)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(lists, [addr]);
+        assert!(weak.upgrade().is_some(), "kept until the caller has taken the host sides");
+        drop(kept);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

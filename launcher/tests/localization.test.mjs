@@ -66,6 +66,16 @@ test('Series S native mode matches supported DLSS output sizes', () => {
   assert.ok(allowsNative('series-x', '3840x2160', 'dlss', true))
 })
 
+test('Series S Auto is Quality only on cards with a 10 GB budget', () => {
+  for (const [gb, mode] of [[6, 'performance'], [8, 'performance'], [10, 'performance'], [12, 'quality'], [16, 'quality']]) {
+    assert.equal(defaultUpscalerMode('series-s', gb * 2 ** 30), mode, `${gb} GB`)
+    assert.equal(defaultUpscalerMode('series-x', gb * 2 ** 30), 'performance', `${gb} GB`)
+  }
+  assert.equal(defaultUpscalerMode('series-s'), 'performance')
+  assert.equal(renderDimensions('series-s', '1920x1080', 'default', 'dlss', true, 8 * 2 ** 30), '960×544')
+  assert.equal(renderDimensions('series-s', '1920x1080', 'default', 'dlss', true, 12 * 2 ** 30), '1280×720')
+})
+
 test('DLSS preview follows the output resolution on both profiles', () => {
   for (const profile of ['series-s', 'series-x']) {
     for (const [mode, size] of Object.entries({
@@ -90,7 +100,7 @@ test('Auto follows the console for all host backends while explicit Performance 
   for (const [backend, nvidia] of [['dlss', true], ['fsr', false], ['xess', false], ['default', true], ['default', false]]) {
     for (const profile of ['series-x', 'series-s', 'series-x']) {
       const seriesS = profile === 'series-s'
-      const preview = (resolution, mode) => renderDimensions(profile, resolution, mode, backend, nvidia)
+      const preview = (resolution, mode) => renderDimensions(profile, resolution, mode, backend, nvidia, 12 * 2 ** 30)
       for (const mode of ['default', 'auto']) {
         assert.equal(preview('default', mode), seriesS ? '1280×720' : '1920×1088')
         assert.equal(preview('1920x1080', mode), seriesS ? '1280×720' : '960×544')
@@ -113,7 +123,7 @@ test('localized Auto selection follows profile changes without overwriting the s
   const values = { upscaler: 'dlss' }
   let html
   const state = {
-    config: { launch }, values, definitions: new Map(), pendingSettingWrites: {}, launchFields,
+    config: { launch }, hardware: { vramBytes: 12 * 2 ** 30 }, values, definitions: new Map(), pendingSettingWrites: {}, launchFields,
     t, esc, tx: (...args) => esc(t(...args)), icons: {}, getLanguage, isNvidiaGpu: () => true,
     allowsNative, defaultUpscalerMode, renderDimensions, saveConfig: async () => {},
     refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
@@ -682,7 +692,7 @@ test('startup recovery renders localized notices and opens only the relevant des
 test('GPU removal preserves the verified reason and reserves memory advice for VRAM', async () => {
   const refine = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'refineFailureNotice')
   const state = {
-    t, launchFields, defaultUpscalerMode, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
+    t, launchFields, defaultUpscalerMode, hardware: { vramBytes: 12 * 2 ** 30 }, config: { launch: { gpuCrashDiagnostics: false, console: 'series-x' } },
     setupChecks: [{ title: 'Pagefile', fix: true }], isBulkSetupFix: () => true, settingValue: () => 'default',
   }
   runInNewContext(launcherScript(refine.getText()), state)

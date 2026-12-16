@@ -26,6 +26,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod autocap;
 mod file;
 mod menu;
 
@@ -315,6 +316,36 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 /// `FPS cap` limiter (`frame_rate`: ours, else the title's own; 0 none).
 fn note_frame_cap(fps: Option<f64>) {
     larp_gpu::overlay::advisor::note_frame_cap(fps.map(|v| v.round() as u32));
+}
+
+/// The automatic frame-rate cap ([`autocap`]): a new cap is queued as an F10
+/// choice of this run, never saved; the next [`asking`] gives it.
+fn auto_frame_cap() {
+    static AUTO: Mutex<autocap::AutoCap> = Mutex::new(autocap::AutoCap::DEFAULT);
+    if !autocap::enabled() {
+        return;
+    }
+    let Some(window) = larp_gpu::pace::latest() else { return };
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter_mut().find(|o| o.def.key == "frame_rate") else { return };
+    // A cap the player or the environment chose is theirs.
+    if o.env.is_some() || o.wanted.is_some() || o.queued.is_some() {
+        return;
+    }
+    let cap = o.written().or(o.title).map_or(autocap::FLOOR, |v| v.round() as u32);
+    let mut auto = AUTO.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(next) = auto.decide(cap, window) else { return };
+    let Some(i) = o.def.choices.iter().position(|c| c.value.round() as u32 == next) else { return };
+    o.queued = Some(Some(i));
+    QUEUED.store(true, Ordering::Release);
+    tracing::info!(
+        from = cap,
+        to = next,
+        p95_interval_ms = f64::from(window.p95_interval_us) / 1e3,
+        p95_busy_ms = f64::from(window.p95_busy_us) / 1e3,
+        "frame-rate cap: auto (LARP_FRAME_RATE_AUTO=0 turns it off)"
+    );
 }
 
 /// Gives the layer the value of one of its own options that takes effect
@@ -1233,6 +1264,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
+    auto_frame_cap();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }

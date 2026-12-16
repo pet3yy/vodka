@@ -2062,6 +2062,11 @@ pub(crate) fn offline_host() -> Result<&'static Host, &'static str> {
     host_for(HostUse::ShaderPreparation)
 }
 
+/// The host GPU if it has been made; never makes it.
+pub(crate) fn host_if_made() -> Option<&'static Host> {
+    HOST.get().and_then(|made| made.as_ref().ok())
+}
+
 /// The host GPU, created on first use. Optional hooks can probe this.
 pub(crate) fn host() -> Option<&'static Host> {
     host_for(HostUse::Gameplay).ok()
@@ -15782,6 +15787,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// Each interval less its frame-event waits ([`crate::pace`]).
+    busy: Vec<u32>,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -15801,6 +15808,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            busy: Vec::new(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -15816,10 +15824,13 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        let mut busy = std::mem::take(&mut self.busy);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
+            busy.sort_unstable();
+            crate::pace::publish(&times, &busy);
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
@@ -15841,6 +15852,8 @@ impl Meter {
         }
         times.clear();
         self.intervals = times;
+        busy.clear();
+        self.busy = busy;
     }
 
     /// Counts a presented frame.
@@ -15860,9 +15873,11 @@ impl Meter {
         } else {
             [[0; 2]; 2]
         };
+        let waited_us = crate::pace::take_waited();
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            self.busy.push(dt_us.saturating_sub(waited_us));
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.

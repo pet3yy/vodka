@@ -8,7 +8,14 @@
 //! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
 //! `Releaser::Queue` pass accounting).
 //!
-//! What runs where:
+//! What runs where (with list calls written down, `crate::list::thin`, and
+//! `LARP_SUBMIT_AHEAD_TRANSLATE` not `0`, [`translates`]): on the title's
+//! thread only the closing of its lists (`crate::list::thin_close`: the
+//! batch marked required, each list's recording taken); on
+//! `larp-submit-ahead`, in line, the wait for their translation (the worker
+//! translates what no thread has begun, as the title's thread did), then
+//! all that follows below. The title's `ExecuteCommandLists` then costs it
+//! no translation; its present still drains the line. Otherwise:
 //! - On the title's thread, at `ExecuteCommandLists`: what touches the title's
 //!   lists (`crate::list::detach`, `detach_parts` from the first list cut at a
 //!   memory-value wait, and frame-generation's note of an upscaler dispatch).
@@ -74,10 +81,37 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether, with submit ahead on and list calls written down, the title's
+/// `ExecuteCommandLists` also leaves the wait for its lists' translation to
+/// `larp-submit-ahead` (`LARP_SUBMIT_AHEAD_TRANSLATE`, on unless `0`): the
+/// call closes the lists and returns, and the worker translates what no
+/// thread has begun, waits for the rest, then takes and sends them. Without
+/// it the call waits for the translation, then hands the lists over.
+pub(crate) fn translates() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = translate_flag(on(), crate::list::thin_on(), std::env::var("LARP_SUBMIT_AHEAD_TRANSLATE").ok().as_deref());
+        if on {
+            tracing::info!(
+                "submit ahead: lists are translated to their ends on larp-submit-ahead \
+                 (LARP_SUBMIT_AHEAD_TRANSLATE=0 waits on the title's thread)"
+            );
+        }
+        on
+    })
+}
+
+fn translate_flag(ahead: bool, thin: bool, asked: Option<&str>) -> bool {
+    ahead && thin && !asked.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
+    /// A title submission whose lists are closed and may still be being
+    /// translated: queue, lists.
+    Closed(usize, crate::list::ThinClosing),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
 }
@@ -137,7 +171,9 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// On the worker: microseconds translating or waiting for lists' translation.
+const TRANSLATE_US: usize = LATE + 1;
+const N: usize = TRANSLATE_US + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -160,11 +196,12 @@ fn started() -> bool {
     })
 }
 
-/// Enqueues `work` in FIFO order behind previously queued calls.
-fn push(work: Work) {
+/// Enqueues `work` in FIFO order behind previously queued calls: its
+/// place in the line (the count of calls pushed with it; 0: run here).
+fn push(work: Work) -> u64 {
     if !started() {
         run(work);
-        return;
+        return 0;
     }
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
@@ -177,24 +214,85 @@ fn push(work: Work) {
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
+    let at = line.pushed;
     PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
+    at
+}
+
+/// Waits until the call at place `at` in the line ([`push`]) has run.
+fn wait_for(at: u64, why: Drain) {
+    if at == 0 || WORKER.get() || DONE.load(SeqCst) >= at {
+        return;
+    }
+    let began = Instant::now();
+    let mut line = lock();
+    while line.done < at {
+        line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(line);
+    add(DRAINS + 2 * why as usize, 1);
+    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+}
+
+/// Whether the title's present goes into the line too (`LARP_PRESENT_AHEAD=1`
+/// with submit ahead on; never in a diagnostics build, whose present-time
+/// captures read the frame as the title leaves it). The title's thread does
+/// the present's bookkeeping and returns; the host's present runs on
+/// `larp-submit-ahead` behind the frame's submissions. A present waits for
+/// the one before it to have run, so the title is at most one frame ahead.
+pub(crate) fn presents() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = present_flag(on(), cfg!(feature = "diagnostics"), std::env::var("LARP_PRESENT_AHEAD").ok().as_deref());
+        if on {
+            tracing::info!(
+                "present ahead (LARP_PRESENT_AHEAD=1): the host's present runs on larp-submit-ahead, \
+                 the title at most one frame ahead"
+            );
+        }
+        on
+    })
+}
+
+fn present_flag(ahead: bool, diagnostics: bool, asked: Option<&str>) -> bool {
+    ahead && !diagnostics && asked.is_some_and(opted_value)
+}
+
+/// The place in the line of the last present pushed ([`push_present`]).
+static LAST_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// Queues a present ([`presents`]) once the one before it has run.
+pub(crate) fn push_present(present: impl FnOnce() + Send + 'static) {
+    wait_for(LAST_PRESENT.load(SeqCst), Drain::Present);
+    add(OTHER, 1);
+    let at = push(Work::Call(Box::new(present)));
+    LAST_PRESENT.store(at, SeqCst);
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead));
+    let _ = push(Work::Lists(ahead));
+    add(TAKE_US, began.elapsed().as_micros() as u64);
+}
+
+/// Enqueues a title submission whose lists are closed, for translation and
+/// sending on the worker ([`translates`]).
+pub(crate) fn push_closed(queue: crate::object::This, closing: crate::list::ThinClosing, lists: usize, began: Instant) {
+    add(CALLS, 1);
+    add(LISTS, lists as u64);
+    let _ = push(Work::Closed(queue as usize, closing));
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+    let _ = push(Work::Call(Box::new(call)));
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -224,6 +322,14 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::Closed(queue, closing) => {
+            let began = Instant::now();
+            let (lists, kept) = closing.finish(false);
+            add(TRANSLATE_US, began.elapsed().as_micros() as u64);
+            crate::queue::submit_translated(queue as crate::object::This, &lists);
+            // Their host sides are taken: the lists of ours may be used again.
+            drop(kept);
+        }
         Work::Call(call) => call(),
     }
 }
@@ -286,7 +392,8 @@ pub(crate) fn line(frames: f64) {
         "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
-         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
+         {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them ({:.3} of it translating \
+         or waiting for translation), begun {:.3} ms after \
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
         per(s[CALLS]),
         per(s[LISTS]),
@@ -303,6 +410,7 @@ pub(crate) fn line(frames: f64) {
         ms(s[FULL_US]),
         per(s[FULL]),
         ms(s[RUN_US]),
+        ms(s[TRANSLATE_US]),
         s[DELAY_US] as f64 / 1e3 / runs as f64,
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
@@ -312,7 +420,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, opted_value, present_flag, push, push_present, translate_flag, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -327,6 +435,61 @@ mod tests {
         assert!(!opted_value("false"));
         assert!(!opted_value(""));
         assert!(!opted_value("2"));
+    }
+
+    #[test]
+    fn translation_moves_only_with_submit_ahead_and_written_down_lists() {
+        assert!(translate_flag(true, true, None));
+        assert!(translate_flag(true, true, Some("1")));
+        assert!(!translate_flag(true, true, Some(" 0 ")));
+        assert!(!translate_flag(true, true, Some("off")));
+        assert!(!translate_flag(false, true, None));
+        assert!(!translate_flag(true, false, None));
+    }
+
+    #[test]
+    fn presents_go_ahead_only_when_asked_with_submit_ahead_and_never_in_diagnostics() {
+        assert!(present_flag(true, false, Some("1")));
+        assert!(!present_flag(true, false, None));
+        assert!(!present_flag(true, false, Some("0")));
+        assert!(!present_flag(false, false, Some("1")));
+        assert!(!present_flag(true, true, Some("1")));
+    }
+
+    /// A present waits for the one before it: the title is at most one
+    /// frame ahead of the host's presents.
+    #[test]
+    fn a_present_is_queued_only_once_the_one_before_it_has_run() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let first_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&first_ran);
+        push_present(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            ran.store(true, Ordering::SeqCst);
+        });
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&order);
+        push_present(move || seen.lock().unwrap().push(2));
+        assert!(first_ran.load(Ordering::SeqCst), "the second present waited for the first");
+        wait_all(Drain::Other);
+        assert_eq!(*order.lock().unwrap(), [2]);
+    }
+
+    /// A closed submission takes its place in the line like any call.
+    #[test]
+    fn a_closed_submission_runs_in_line_order() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mark = |i: u32| {
+            let seen = Arc::clone(&seen);
+            Work::Call(Box::new(move || seen.lock().unwrap().push(i)))
+        };
+        push(mark(1));
+        // No queue: the submission is translated (it has no lists) and
+        // given to nothing.
+        super::push_closed(std::ptr::null(), crate::list::thin_close(&[]), 0, std::time::Instant::now());
+        push(mark(2));
+        wait_all(Drain::Other);
+        assert_eq!(*seen.lock().unwrap(), [1, 2]);
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

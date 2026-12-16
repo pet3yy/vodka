@@ -1,5 +1,13 @@
 [
   {
+    "name": "RTX 3070 8 GB Series S Auto picks Performance under a 10 GB budget",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080"},
+    "settings": {"upscaler": "dlss", "ray_reconstruction": "off", "frame_generation": "off"},
+    "estimate": 5.4, "budget": 7.04, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
     "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR and FG off",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"console": "series-s", "resolution": "1920x1080"},
@@ -19,7 +27,7 @@
     "name": "FSR ignores DLSS preset and RR",
     "gpu": "NVIDIA GeForce RTX 2060", "arch": "turing", "gb": 8,
     "launch": {"dlssPreset": "L"},
-    "settings": {"upscaler": "fsr", "ray_reconstruction": "on"},
+    "settings": {"upscaler_mode": "quality", "upscaler": "fsr", "ray_reconstruction": "on"},
     "estimate": 5.4, "budget": 7.04, "verdict": "fits",
     "flagged": [], "trim": []
   },
@@ -51,7 +59,7 @@
     "name": "RTX 3070 unknown VRAM with preset M stays quiet",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 0,
     "launch": {"dlssPreset": "M"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 5.55, "budget": 0, "verdict": "fits",
     "flagged": [], "trim": []
   },
@@ -107,7 +115,7 @@
     "name": "Headroom of 0.60 GB fits",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.5,
     "launch": {},
-    "settings": {"frame_generation": "2x"},
+    "settings": {"upscaler_mode": "quality", "frame_generation": "2x"},
     "estimate": 6, "budget": 6.6, "verdict": "fits",
     "flagged": [], "trim": []
   },
@@ -123,7 +131,7 @@
     "name": "Headroom of exactly 0.55 GB is tight",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.5,
     "launch": {"resolution": "2560x1440"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 6.05, "budget": 6.6, "verdict": "tight",
     "flagged": ["resolution", "upscaler_mode"], "trim": []
   },
@@ -131,7 +139,7 @@
     "name": "Headroom of 0.56 GB fits",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.51,
     "launch": {"resolution": "2560x1440"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 6.05, "budget": 6.61, "verdict": "fits",
     "flagged": [], "trim": []
   },
@@ -139,7 +147,7 @@
     "name": "Turing INT8 precision forces preset M",
     "gpu": "NVIDIA GeForce RTX 2080", "arch": "turing", "gb": 8,
     "launch": {"dlssInt8": "m-int8"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 5.55, "budget": 7.04, "verdict": "tight",
     "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
   },
@@ -147,7 +155,7 @@
     "name": "Ampere INT8 performance forces preset M",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"dlssInt8": "m-perf"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 5.55, "budget": 7.04, "verdict": "tight",
     "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
   },
@@ -155,7 +163,7 @@
     "name": "Forced INT8 preset L also overrides the stock SR preset",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"dlssInt8": "l-perf", "dlssPreset": "K"},
-    "settings": {},
+    "settings": {"upscaler_mode": "quality"},
     "estimate": 5.55, "budget": 7.04, "verdict": "tight",
     "flagged": ["dlssInt8"], "trim": ["dlssInt8"]
   },
@@ -171,7 +179,7 @@
     "name": "RR uses its own model instead of regular or INT8 presets",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
     "launch": {"dlssPreset": "M", "dlssInt8": "m-perf"},
-    "settings": {"ray_reconstruction": "on"},
+    "settings": {"upscaler_mode": "quality", "ray_reconstruction": "on"},
     "estimate": 6.45, "budget": 7.04, "verdict": "fits",
     "flagged": [], "trim": []
   },

@@ -295,7 +295,10 @@ fn make_scratch(size: u64) -> Option<ID3D12Resource> {
 /// Call after gameplay host initialization. A full-size reservation cannot
 /// consume space in an active arena. Dropping it leaves the whole arena idle.
 pub(crate) fn prewarm() {
-    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+    // Under a 10 GiB budget the 16 MiB reservation waits for the first detile.
+    // Startup has no frame sample yet, so ask the device directly.
+    let tight = crate::cardmem::fresh_figures().is_some_and(|f| f.system != 0 && f.system < 10 << 30);
+    if !enabled() || tight || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
         return;
     }
     drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));

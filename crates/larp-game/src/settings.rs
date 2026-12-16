@@ -540,7 +540,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for (its frame interval and game-clock step). Default: auto, 30 or 60 by what the PC holds steadily.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
@@ -563,7 +563,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S defaults to Quality (1280x720 at 1920x1080) on 10 GB+ cards, else Performance. Series X to Performance. S DLAA experimental to 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),

@@ -172,11 +172,32 @@ pub fn native_available() -> bool {
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
+/// The DXGI budget at which Series S Auto picks Quality. Under it, Quality's
+/// 78% more pixels push 6 to 8 GB cards past their budget (#3157, #3198).
+const AUTO_QUALITY_BUDGET: u64 = 10 << 30;
+
 /// The host upscaler's Auto choice, shared with the F10 value label.
-pub const fn default_scale(console: Console) -> f32 {
-    match console {
-        Console::SeriesS => QUALITY,
-        Console::SeriesX => 0.5,
+pub fn default_scale(console: Console) -> f32 {
+    // Decided once a run: a flip would reset the title's renderer. Only an
+    // existing device is asked; the F10 label must not make one.
+    static ROOMY: OnceLock<bool> = OnceLock::new();
+    let roomy = match ROOMY.get() {
+        Some(&roomy) => Some(roomy),
+        None => crate::host::host_if_made()
+            .and_then(|h| h.video_memory())
+            .map(|[system, ..]| system)
+            .filter(|&system| system != 0)
+            .map(|system| *ROOMY.get_or_init(|| system >= AUTO_QUALITY_BUDGET)),
+    };
+    auto_scale(console, roomy)
+}
+
+/// Auto's scale; `roomy` is unknown before the card reports its budget, and
+/// then the smaller render size is the safe one.
+const fn auto_scale(console: Console, roomy: Option<bool>) -> f32 {
+    match (console, roomy) {
+        (Console::SeriesS, Some(true)) => QUALITY,
+        _ => 0.5,
     }
 }
 
@@ -2413,9 +2434,10 @@ mod tests {
                     TAKEN.store(selection, Relaxed);
                     f32::from_bits(selection as u32)
                 };
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                // No card in tests: Auto takes the smaller size on both profiles.
+                assert_eq!(take(), 0.5);
                 let (w, h, expected) = if series_s {
-                    (1920, 1080, (1280, 720))
+                    (1920, 1080, (960, 544))
                 } else {
                     (3840, 2160, (1920, 1088))
                 };
@@ -2431,9 +2453,20 @@ mod tests {
                     assert_eq!(take(), 1.0);
                 }
                 ask_scale(None);
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(take(), 0.5);
                 assert_eq!(render_size(w, h), expected);
             }
+        }
+    }
+
+    #[test]
+    fn series_s_auto_picks_quality_only_on_roomy_cards() {
+        use super::auto_scale;
+        assert_eq!(auto_scale(Console::SeriesS, Some(true)), QUALITY);
+        assert_eq!(auto_scale(Console::SeriesS, Some(false)), 0.5);
+        assert_eq!(auto_scale(Console::SeriesS, None), 0.5);
+        for roomy in [Some(true), Some(false), None] {
+            assert_eq!(auto_scale(Console::SeriesX, roomy), 0.5);
         }
     }
 

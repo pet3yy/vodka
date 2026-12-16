@@ -324,6 +324,21 @@ fn submit_cut(this: This, lists: &[This]) {
     release_held(false, Releaser::Queue);
 }
 
+/// On `larp-submit-ahead` ([`crate::submitahead::translates`]): a title
+/// submission whose lists are translated, given to its queue as
+/// [`execute`] gives it with submit ahead on (taken, then run).
+pub(crate) fn submit_translated(this: This, lists: &[This]) {
+    if this.is_null() || crate::host::host_if_made().is_none() {
+        return;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    #[cfg(feature = "diagnostics")]
+    crate::passes::submitted(this as usize, queue(this).kind, lists.iter().flat_map(|&l| crate::list::host_parts(l)));
+    let ahead = Ahead::take(this, lists);
+    crate::dlssfg::submitted(lists);
+    ahead.run();
+}
+
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
 /// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
@@ -798,6 +813,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Submit ahead with translation on its thread: the lists are
+        // closed here and the call returns; `larp-submit-ahead` waits for
+        // their translation, then takes and sends them, in the order of
+        // the title's queue calls. Not inside a global table's rewrite on
+        // this thread: a translation waits for it to end, and a full line
+        // would wait for that translation.
+        if !this.is_null() && crate::submitahead::translates() && !crate::list::tables_rewriting() {
+            let began = std::time::Instant::now();
+            larp_tracy::title_thread_name("title: submits");
+            let closing = crate::list::thin_close(lists);
+            crate::submitahead::push_closed(this, closing, lists.len(), began);
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -1111,16 +1139,19 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    crate::submitahead::drain(crate::submitahead::Drain::Present);
+    // `LARP_PRESENT_AHEAD`: the releases and the host's present below go
+    // into the submit-ahead line behind the frame's submissions
+    // ([`crate::submitahead::presents`]); the rest stays here.
+    let ahead = crate::submitahead::presents();
+    if !ahead {
+        crate::submitahead::drain(crate::submitahead::Drain::Present);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
-    // The present is sent ahead too: what waits for a value a flight will
-    // write runs behind that flight, and nothing is settled here; what a
-    // queue holds runs in its own order before anything is forced.
-    if crate::host::late() {
-        release_held(false, Releaser::Present);
+    if !ahead {
+        release_before_present();
     }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence or memory value: a wait is not kept across frames.
@@ -1140,7 +1171,6 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let total_draws = crate::draw::drawn();
     if frame.is_power_of_two() {
@@ -1168,6 +1198,7 @@ extern "system" fn present(
         }
     }
     let world = crate::draw::presented(total_draws);
+    let mut pushed = false;
     crate::capture::frame_drew(frame, world);
     #[cfg(feature = "diagnostics")]
     if crate::capture::listed(frame) {
@@ -1208,14 +1239,32 @@ extern "system" fn present(
                         .flatten()
                 })
                 .collect();
-            let reflex = crate::reflex::present_begin();
-            let shown = host.present(&texture, &over, frame);
-            crate::reflex::present_end(reflex);
-            #[cfg(feature = "diagnostics")]
-            blinks(frame, resource, shown, total_draws);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = shown;
+            if ahead {
+                let picture = Picture { texture, over };
+                crate::submitahead::push_present(move || {
+                    let picture = picture;
+                    release_before_present();
+                    if let Some(host) = crate::host::host_if_made() {
+                        let reflex = crate::reflex::present_begin();
+                        let _ = host.present(&picture.texture, &picture.over, frame);
+                        crate::reflex::present_end(reflex);
+                    }
+                });
+                pushed = true;
+            } else {
+                let reflex = crate::reflex::present_begin();
+                let shown = host.present(&texture, &over, frame);
+                crate::reflex::present_end(reflex);
+                #[cfg(feature = "diagnostics")]
+                blinks(frame, resource, shown, total_draws);
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = shown;
+            }
         }
+    }
+    // Ahead with nothing to show: the releases still go in line.
+    if ahead && !pushed {
+        crate::submitahead::push_present(release_before_present);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -1227,6 +1276,29 @@ extern "system" fn present(
     larp_tracy::frame_mark();
     S_OK
 }
+/// What a queue holds at a present runs before it is shown. The present is
+/// sent ahead too: what waits for a value a flight will write runs behind
+/// that flight, and nothing is settled here; what a queue holds runs in its
+/// own order first, then whatever is left, forced (see [`present`]).
+fn release_before_present() {
+    if crate::host::late() {
+        release_held(false, Releaser::Present);
+    }
+    release_held(true, Releaser::Present);
+}
+
+/// A present's picture taken on the title's thread for `larp-submit-ahead`
+/// ([`crate::submitahead::presents`]): the host sides are held by their
+/// `Arc`s, so the title's resources may go meanwhile.
+struct Picture {
+    texture: std::sync::Arc<crate::resource::HostTexture>,
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: host textures are D3D12 resources, free-threaded, and the
+// presenter takes its own lock.
+unsafe impl Send for Picture {}
+
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
 #[cfg(feature = "diagnostics")]

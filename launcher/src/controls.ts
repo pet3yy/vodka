@@ -794,15 +794,18 @@ const renderScales = new Map([
   ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
 ])
 
-export function defaultUpscalerMode(profile: string): string {
-  return profile === 'series-s' ? 'quality' : 'performance'
+// Keep in sync with larp-gpu dlss::default_scale and src-tauri/src/budget.rs:
+// Series S Auto is Quality only from a 10 GB usable budget (88% of VRAM).
+export function defaultUpscalerMode(profile: string, vramBytes?: number | null): string {
+  const budget = Math.round(Math.round((vramBytes ?? 0) * 100 / 2 ** 30) * 88 / 100)
+  return profile === 'series-s' && budget >= 1000 ? 'quality' : 'performance'
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.
-export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
+export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean, vramBytes?: number | null): string {
   const output = outputSize(profile, resolution)
   const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
-  const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(profile)
+  const effective = mode === 'default' || mode === 'auto' ? defaultUpscalerMode(profile, vramBytes)
     : mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
   const scale = renderScales.get(effective)
   if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''

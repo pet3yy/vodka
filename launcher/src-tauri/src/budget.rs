@@ -75,8 +75,11 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         || matches!(hw.arch.as_str(), "turing" | "ampere" | "ada" | "blackwell");
     let dlss = nvidia && matches!(value("upscaler"), "dlss" | "default");
     let rr = dlss && value("ray_reconstruction") == "on";
+    let total = (hw.vram_bytes.unwrap_or_default() as f64 * 100.0 / 1_073_741_824.0).round() as u64;
+    let budget = (total * 88 + 50) / 100;
+    // Mirrors larp-gpu's dlss::default_scale: Series S Auto is Quality from a 10 GB budget.
     let mode = match value("upscaler_mode") {
-        "default" | "auto" if !x => "quality",
+        "default" | "auto" if !x && budget >= 1000 => "quality",
         "native"
             if !x
                 && !matches!(
@@ -162,8 +165,6 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         );
     }
 
-    let total = (hw.vram_bytes.unwrap_or_default() as f64 * 100.0 / 1_073_741_824.0).round() as u64;
-    let budget = (total * 88 + 50) / 100;
     let over = budget > 0 && estimate >= budget;
     let tight = budget > 0 && estimate + TIGHT_MARGIN >= budget;
     let mut flagged_controls = Vec::new();

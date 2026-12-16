@@ -193,13 +193,16 @@ test('trim restores inherited choices and never offers a no-op on a small GPU', 
   const app = fixture()
   app.hardware = { ...ampere, vramBytes: 6.25 * 2 ** 30 }
   app.config = config()
+  // Under a 10 GB budget Auto is already Performance: nothing to trim.
   app.values = { frame_rate: '120' }
+  assert.notEqual(app.currentFit().verdict, 'over')
+  app.values = { frame_rate: '120', upscaler_mode: 'quality' }
   assert.equal(app.currentFit().verdict, 'over')
   app.handleFitAction('trim-fit')
   assert.equal(app.values.upscaler_mode, 'performance')
   app.handleFitAction('undo-fit')
-  assert.deepEqual(app.values, { frame_rate: '120' })
-  assert.equal(app.writes.at(-1).upscaler_mode, 'default')
+  assert.deepEqual(app.values, { frame_rate: '120', upscaler_mode: 'quality' })
+  assert.equal(app.writes.at(-1).upscaler_mode, 'quality')
   app.hardware = { ...ampere, vramBytes: 4 * 2 ** 30 }
   app.values.upscaler_mode = 'performance'
   assert.equal(app.currentFit().verdict, 'over')
